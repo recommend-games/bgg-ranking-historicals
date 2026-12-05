@@ -1,0 +1,51 @@
+.claude/
+.worktrees/
+
+# OS files
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+.Spotlight-V100
+.Trashes
+.fseventsd
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.directory
+.nfs*
+
+# Partial downloads and temporary files (not the partial/ snapshots directory)
+*.part
+*.partial
+*.crdownload
+*.download
+*.tmp
+*.temp
+
+# Lock files of open documents
+.~lock.*#
+~$*
+
+# Backups and editor files
+*~
+*.bak
+*.backup
+*.old
+*.orig
+*.rej
+*.swp
+*.swo
+.#*
+\#*#
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
