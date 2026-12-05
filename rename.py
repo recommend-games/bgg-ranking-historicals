@@ -31,7 +31,14 @@ def first_commit_date(repo: Repo, path_file: Path) -> Optional[datetime]:
     """Find the first commit date of a given file."""
 
     git = repo.git()
-    log = git.log("--reverse", "--date-order", "--pretty=format:%aI", "--", path_file)
+    log = git.log(
+        "--full-history",
+        "--reverse",
+        "--date-order",
+        "--pretty=format:%aI",
+        "--",
+        path_file,
+    )
     if not log:
         return None
     date_iso = next(iter(log.split("\n", 1)), None)
