@@ -25,6 +25,9 @@ are skipped.
 
 Dumps with the same content as a file already in the output directory are
 skipped, whatever their name, so copies like "… (2).zip" are added only once.
+
+With --delete-sources, source files are deleted once all their CSVs are
+committed: their Git blob IDs must be in HEAD under the output directory.
 """
 
 import argparse
@@ -275,24 +278,134 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def git_blob_id(content: bytes) -> str:
+    """The ID Git gives a file with this content (without any filters)."""
+    header = f"blob {len(content)}\0".encode()
+    return hashlib.sha1(header + content).hexdigest()
+
+
+def committed_blob_ids(repo: Repo, out_dir: Path) -> set[str]:
+    """IDs of all files under out_dir in the repo's HEAD commit."""
+
+    work_tree = Path(repo.working_tree_dir).resolve()
+    try:
+        rel_dir = out_dir.relative_to(work_tree)
+    except ValueError as exc:
+        raise ValueError(f"<{out_dir}> is not inside the repo <{work_tree}>") from exc
+
+    if not repo.head.is_valid():
+        return set()
+
+    # Lines look like "<mode> blob <id>\t<path>"
+    output = repo.git.ls_tree("-r", "HEAD", "--", rel_dir.as_posix())
+    return {line.split()[2] for line in output.splitlines() if line}
+
+
+def delete_persisted_sources(
+    *,
+    sources: Iterable[str | Path],
+    persisted: set[str],
+    dry_run: bool = False,
+) -> int:
+    """Delete source files whose CSVs are all committed to the repo.
+
+    Files that can't be read, zips with anything but CSVs in them, and files
+    with any CSV that isn't committed are kept.
+    """
+
+    deleted = 0
+    kept = 0
+
+    for path in sorted(set(find_files(sources))):
+        suffix = path.suffix.lower()
+        try:
+            if suffix == ".zip":
+                with zipfile.ZipFile(path) as archive:
+                    entries = [i for i in archive.infolist() if not i.is_dir()]
+                    others = [
+                        i.filename
+                        for i in entries
+                        if not i.filename.lower().endswith(".csv")
+                    ]
+                    if others:
+                        LOGGER.info(
+                            "<%s> contains other files than CSVs (%s), keeping it",
+                            path,
+                            ", ".join(others),
+                        )
+                        kept += 1
+                        continue
+                    blob_ids = [git_blob_id(archive.read(info)) for info in entries]
+            elif suffix == ".csv":
+                blob_ids = [git_blob_id(path.read_bytes())]
+            else:
+                continue
+        except READ_ERRORS as exc:
+            LOGGER.warning("Unable to read <%s>, keeping it: %r", path, exc)
+            kept += 1
+            continue
+
+        if not blob_ids:
+            LOGGER.info("<%s> contains no CSV, keeping it", path)
+            kept += 1
+            continue
+
+        missing = sum(blob_id not in persisted for blob_id in blob_ids)
+        if missing:
+            LOGGER.info(
+                "<%s> has %d CSV(s) that aren't committed, keeping it",
+                path,
+                missing,
+            )
+            kept += 1
+            continue
+
+        LOGGER.info(
+            "%s <%s>, all its content is committed",
+            "Would delete" if dry_run else "Deleting",
+            path,
+        )
+        deleted += 1
+        if not dry_run:
+            path.unlink()
+
+    LOGGER.info(
+        "%s %d source file(s), kept %d",
+        "Would delete" if dry_run else "Deleted",
+        deleted,
+        kept,
+    )
+
+    return deleted
+
+
 def add_dumps(
     *,
     sources: Iterable[str | Path],
     out_dir: str | Path,
-    repo_dir: str | Path | None,
+    repo_dir: str | Path,
+    commit: bool = True,
+    delete_sources: bool = False,
     strict: bool = False,
     dry_run: bool = False,
 ) -> int:
-    """Copy dumps missing from out_dir, committing each file if repo_dir is given.
+    """Copy dumps missing from out_dir, committing each file unless commit is False.
 
     In strict mode, a missing or mismatched date in a file name raises a
     FileNameDateError before anything is written.
+
+    With delete_sources, source files are deleted afterwards if all their CSVs
+    are committed to the repo (in a dry run: committed or about to be).
     """
 
     out_dir = Path(out_dir).resolve()
-    repo = Repo(repo_dir) if repo_dir is not None else None
+    repo = Repo(repo_dir)
 
-    if repo is not None and not dry_run and repo.index.diff("HEAD"):
+    if delete_sources:
+        # Fail early if out_dir isn't inside the repo
+        committed_blob_ids(repo, out_dir)
+
+    if commit and not dry_run and repo.index.diff("HEAD"):
         raise RuntimeError(
             "There are staged changes in the repo, commit or unstage them first"
         )
@@ -318,6 +431,8 @@ def add_dumps(
         for path in existing_files:
             digests.setdefault(sha256_file(path), path.name)
     added_names: set[str] = set()
+    # Git blob IDs of the files that would be committed, for dry runs
+    added_blob_ids: set[str] = set()
 
     added = 0
     broken: list[str] = []
@@ -361,12 +476,14 @@ def add_dumps(
 
         if dry_run:
             print(out_path)
+            if commit:
+                added_blob_ids.add(git_blob_id(content))
             continue
 
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(content)
 
-        if repo is not None:
+        if commit:
             repo.index.add([out_path])
             rel_path = out_path.relative_to(Path(repo.working_tree_dir).resolve())
             repo.index.commit(f"{dump.source} -> {rel_path}")
@@ -378,6 +495,15 @@ def add_dumps(
             "Skipped %d unreadable dump(s): %s",
             len(broken),
             ", ".join(broken),
+        )
+
+    if delete_sources:
+        # Only what's in HEAD now counts as persisted
+        persisted = committed_blob_ids(repo, out_dir) | added_blob_ids
+        delete_persisted_sources(
+            sources=sources,
+            persisted=persisted,
+            dry_run=dry_run,
         )
 
     return added
@@ -469,6 +595,12 @@ def _parse_args():
         help="Only write the files, don't commit them",
     )
     parser.add_argument(
+        "--delete-sources",
+        "-D",
+        action="store_true",
+        help="Delete source files whose CSVs are all committed to the repo",
+    )
+    parser.add_argument(
         "--strict",
         "-s",
         action="store_true",
@@ -519,7 +651,9 @@ def main():
         add_dumps(
             sources=args.sources,
             out_dir=args.out_dir,
-            repo_dir=None if args.no_commit else args.repo,
+            repo_dir=args.repo,
+            commit=not args.no_commit,
+            delete_sources=args.delete_sources,
             strict=args.strict,
             dry_run=args.dry_run,
         )
