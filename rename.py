@@ -13,7 +13,7 @@
 import argparse
 import logging
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Optional
 
@@ -35,7 +35,8 @@ def first_commit_date(repo: Repo, path_file: Path) -> Optional[datetime]:
     if not log:
         return None
     date_iso = next(iter(log.split("\n", 1)), None)
-    return parse_date(date_iso) or None
+    date = parse_date(date_iso)
+    return date.astimezone(UTC) if date else None
 
 
 def rename_file(
